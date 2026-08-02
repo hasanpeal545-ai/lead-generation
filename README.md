@@ -1,166 +1,170 @@
-# BrightPath Lead Qualification & Communication Automation
+# BrightPath Lead Qualification Engine
 
-> Built by a 10-year Python/AI instructor to explore what happens when
-> LangGraph, Google Sheets, Slack, and HubSpot are connected into a
-> real business workflow — not a tutorial, but a system that actually runs.
+An AI lead-qualification pipeline for a consulting practice. A prospect fills in
+a Google Form; from that moment every step runs on its own until exactly one
+human decision — a button press in Slack. A LangGraph agent parses the budget in
+Python, scores the lead as Hot or Warm against a fixed rule set, writes five
+analysis columns back into the source sheet, drafts a reply email in a tone
+matched to the temperature, and waits for approval. On approval the mail goes
+out over Gmail SMTP, the contact is created or merged in HubSpot with its full
+email history, and a follow-up is booked three days out. Every pending approval
+and scheduled job is persisted to SQLite, so a restart loses nothing.
 
-A potential client fills out a Google Form. From that moment, everything
-is automatic until one single click: your Slack approval. Approve it and
-the reply goes out, the contact lands in HubSpot, and a follow-up is
-booked for 3 business days later.
+Built as a study in wiring real third-party services together — the failure
+modes that only show up once Google, Slack, Groq and HubSpot are all in the same
+request path.
+
+* * *
+
+## Architecture
 
 ```
-Google Form
-    |
-    v
-Apps Script --POST--> FastAPI webhook              Processing Status
-                           |
-                           +- read the sheet row .............. Received
-                           +- AI decides Hot / Warm ........... Classified
-                           +- write 5 AI columns back ......... Sheet Updated
-                           +- AI writes the reply email draft
-                           +- post to Slack with 3 buttons .... Awaiting Approval
-                                    |
-             +----------------------+----------------------+
-             |                      |                      |
-         [Approve]              [Reject]                [Edit]
-             |                      |                      |
-             v                      v                      v
-     send the email ..... Email Sent                 edit the text
-     save to HubSpot .... Stored in HubSpot          then approve
-     book follow-up
-             |
-             v  (3 business days later, 10:00 Dhaka time)
-     follow-up email .... Follow-up Sent
+Google Form submission
+        |
+        +-- Apps Script onFormSubmit --POST--+     instant
+        |                                    |
+        +-- APScheduler sheet poll (60s) ----+     safety net
+                                             |
+                                             v
+                                 FastAPI  /webhook/form
+                                             |
+                                             v
+                    +--------------------------------------------+
+                    |         LangGraph classification agent      |
+                    |                                            |
+                    |  read_budget  ->  ask_llm  ->  check_result |
+                    |  (pure Python)   (Groq)      (validation)   |
+                    +--------------------------------------------+
+                                             |
+             Google Sheet  <-----------------+     5 AI columns + draft
+                                             |
+                                             v
+                              Slack  [Approve] [Reject] [Edit]
+                                             |
+                +----------------------------+----------------------------+
+                |                            |                            |
+                v                            v                            v
+          Gmail SMTP                    flow stops                   modal popup
+                |                    Status: Rejected            edit -> save -> approve
+                v
+          HubSpot contact
+          + email history
+                |
+                v
+          APScheduler  ---- 3 days, 10:00 Asia/Dhaka ---->  follow-up email
+                                                            (same Gmail thread)
 ```
 
----
+Processing Status is written to the sheet at every stage, so progress is visible
+without opening a log:
 
-## Lead Classification Logic
+```
+Received -> Classified -> Sheet Updated -> Awaiting Approval
+         -> Email Sent -> Stored in HubSpot -> Follow-up Sent
+```
 
-| Criteria | Hot Lead | Warm Lead |
-|---|---|---|
-| Eagerness | Eager to start now | Interested but not urgent |
-| Budget | >= $1000 / month | < $1000 / month |
-| Problem clarity | > 70% | > 50% |
-| Solution clarity | > 80% | > 60% |
-| Start timeline | Immediately / within 1 month | Unknown / 3-6 months |
+`Rejected` and `Error` are terminal.
 
----
+* * *
 
 ## Tech Stack
 
-| Tool | Purpose |
+| Layer | Technology |
 |---|---|
-| Python 3.13 | Core language (tested on 3.13.9, Windows 11) |
-| FastAPI | Webhook receiver and API layer |
-| LangChain + LangGraph | AI agent and workflow orchestration |
-| Groq API (llama-3.3-70b-versatile) | LLM for classification and email drafting |
-| Google Sheets API (gspread) | Read form submissions, write AI results back |
-| Gmail SMTP | Send emails to clients |
-| Slack SDK | Interactive approval buttons |
-| HubSpot API (requests) | CRM contact and deal storage |
-| APScheduler | Follow-up email scheduling |
-| SQLite | Persist pending approvals and scheduled jobs across restarts |
-| Ngrok | Local webhook testing only |
+| Language | Python 3.13 |
+| API / webhook | FastAPI + Uvicorn |
+| Agent workflow | LangChain 1.3 + LangGraph 1.2 |
+| LLM | Groq — `llama-3.3-70b-versatile` |
+| Spreadsheet | Google Sheets API via `gspread`, Service Account auth |
+| Email | Gmail SMTP over SSL, `smtplib` |
+| Approval UI | Slack Bot + Block Kit buttons and modals |
+| CRM | HubSpot v3 REST API via `requests` |
+| Scheduling | APScheduler 3.11, `pytz` |
+| Persistence | SQLite via stdlib `sqlite3` |
+| Tunnel | Ngrok — local development only |
 
----
+* * *
 
-## What I Learned Building This
+## Features
 
-I have been teaching Python, AI, Data Science, and Computer Science
-on Preply for 10 years. This project was a deliberate exercise in going
-beyond theory - connecting real third-party services the way a production
-system actually works.
+- **Deterministic budget parsing.** The form field is free text — `"1k"`,
+  `"$1,000 - $2,500"`, `"Less than $500"`, `"not sure"`. A regex resolves it to
+  a number before the prompt is built, so the model never does arithmetic. A
+  range resolves to its lower bound; an unreadable answer downgrades the lead to
+  Warm.
+- **Two email registers.** Hot leads get an urgent, direct draft closing on
+  *"Let's schedule a call this week"*. Warm leads get a soft, informative one
+  closing on *"We'd love to connect when you're ready"*.
+- **Editable drafts.** Slack does not let a user edit a bot's message, so the
+  Edit button opens a modal pre-filled with the subject and body. Saving redraws
+  the Slack message and rewrites the sheet's draft column.
+- **Threaded follow-ups.** The `Message-ID` of the first email is stored and set
+  as `In-Reply-To` on the follow-up, so Gmail groups both into one conversation
+  instead of two unrelated emails.
+- **Restart-safe scheduling.** Follow-ups live in SQLite, not memory. On startup
+  they are re-registered with APScheduler; anything whose time passed while the
+  process was down fires a minute later.
+- **Idempotent processing.** A row carrying any Processing Status is skipped, so
+  the Apps Script trigger and the 60-second poll cannot both email one prospect.
+- **Signed webhooks.** Slack interactions are verified against the signing
+  secret; the form endpoint requires a shared secret. Malformed or unsigned
+  requests get `401`, never a stack trace.
+- **Self-testing modules.** Every file runs standalone and prints a visible
+  result — a masked credential report, a sheet round-trip, a real Slack message,
+  a real HubSpot contact.
 
-**LangGraph - the most important lesson:**
+* * *
 
-Never use StateGraph(dict). It will not throw an error, but information
-passing between nodes silently breaks. Always define state with TypedDict.
+## Lead Classification
 
-```python
-# Wrong - breaks silently, no error message
-graph = StateGraph(dict)
+A lead is **Hot** only when all four conditions hold. Anything else is **Warm** —
+there is no third bucket, and ambiguity resolves downward.
 
-# Correct - always define structure explicitly
-class LeadState(TypedDict):
-    name: str
-    budget: float
-    problem: str
-    classification: str
+| Criterion | Hot | Warm |
+|---|---|---|
+| Intent | Eager to start | Interested, not urgent |
+| Budget | >= $1000 / month | < $1000 / month |
+| Problem clarity | > 70% | > 50% |
+| Solution clarity | > 80% | > 60% |
+| Timeline | Now or within 1 month | Unknown, or 3–6 months |
 
-graph = StateGraph(LeadState)
-```
+The rules live in `prompts.py` as plain English inside `CLASSIFICATION_RULES`.
+Editing that string changes how leads are judged; no Python is involved.
 
-**Other real-world discoveries:**
+* * *
 
-- Google Service Account - the JSON credential alone is not enough.
-  The client_email inside it must be granted Editor access to the Sheet.
-- Gmail App Password - the 16-character code has spaces. Strip them
-  before passing to SMTP or authentication fails silently with no clear error.
-- Slack interactive buttons - require a public URL and signature
-  verification on every incoming request. Socket Mode must be OFF.
-- APScheduler + SQLite - storing jobs in SQLite means follow-ups
-  survive server restarts. In-memory scheduling loses everything on restart.
-- Polling vs webhook - polling every 60 seconds is more reliable for
-  local development than a Google Apps Script trigger that breaks every
-  time the ngrok URL changes. Running both gives instant response with
-  a 60-second safety net.
-
----
-
-## File Structure
-
-```
-/project
-  main.py              <- starts the app, scheduler, and backup check. No logic.
-  webhook.py           <- the three endpoints and the order things happen in
-  classifier.py        <- LangGraph agent: budget parsing, Groq call, answer checking
-  prompts.py           <- every word sent to the LLM
-  sheets.py            <- the only file that touches Google Sheets
-  email_sender.py      <- the only file that opens an SMTP connection
-  slack_handler.py     <- the only file that calls Slack
-  hubspot_handler.py   <- the only file that calls HubSpot
-  scheduler.py         <- follow-up timing and every-minute backup check
-  database.py          <- the only file that writes SQL
-  config.py            <- the only file that reads .env
-  .env                 <- all credentials (never committed)
-  requirements.txt     <- pinned dependencies
-  CLAUDE.md            <- AI coding assistant instructions
-```
-
-Each file is intentionally decoupled. Any layer can be swapped
-(HubSpot to another CRM, Groq to OpenAI) with minimal changes elsewhere.
-
----
-
-## Setup
-
-### 1. Clone and create virtual environment
+## Quick Start
 
 ```bash
-git clone https://github.com/yourusername/brightpath-lead-automation
-cd brightpath-lead-automation
+git clone https://github.com/hasanpeal545-ai/lead-generation
+cd lead-generation
+
 python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
+venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# credentials
+copy .env.example .env          # then fill it in
+# place service_account.json in the project root
+
+venv\Scripts\python.exe config.py     # verify: masked credential report
+venv\Scripts\python.exe main.py       # start the system
 ```
 
-### 2. Fill in .env
+In a second terminal, expose the port so Slack and Google can reach it:
 
-```
-GROQ_API_KEY=
-GOOGLE_SHEET_ID=
-GOOGLE_SERVICE_ACCOUNT_JSON=./service_account.json
-GMAIL_ADDRESS=
-GMAIL_APP_PASSWORD=
-SLACK_BOT_TOKEN=
-SLACK_CHANNEL_ID=
-SLACK_SIGNING_SECRET=
-HUBSPOT_API_TOKEN=
+```bash
+ngrok.exe http 8000
 ```
 
-### 3. Google Sheet - 15 columns in this exact order
+Open `http://127.0.0.1:8000/health` for a live status page: loaded settings,
+leads awaiting approval, and the next run time of every scheduled job.
+
+`main.py` is required for everything, including outbound follow-ups. Ngrok is
+only needed for **inbound** traffic — Slack button clicks and the form webhook.
+
+### Prerequisites
+
+**Google Sheet** — 15 columns, these names, this order:
 
 ```
 Timestamp | Full Name | Email Draft | Email Address | Company Name |
@@ -170,217 +174,249 @@ Lead Temperature | Qualification | Reason | Recommended Action |
 Processing Status
 ```
 
-Share the sheet with the client_email from service_account.json as Editor.
+Share the sheet as **Editor** with the `client_email` found inside
+`service_account.json`. The key file alone grants nothing.
 
-### 4. HubSpot Private App scopes
+**HubSpot private app** — four scopes:
 
 ```
-crm.objects.contacts.read    crm.objects.contacts.write
-crm.schemas.contacts.read    crm.schemas.contacts.write
+crm.objects.contacts.read     crm.objects.contacts.write
+crm.schemas.contacts.read     crm.schemas.contacts.write
 ```
 
-The last two let the app create its own custom fields on first run:
-Lead Temperature, Budget, Business Type, Email Thread History.
+The schema scopes let the app create its own custom properties on first run:
+`lead_temperature`, `estimated_monthly_budget`, `business_type`,
+`email_thread_history`.
 
-### 5. Slack App settings
+**Slack app** — Socket Mode **off** (it hides the Request URL field),
+Interactivity **on**, Request URL `https://<ngrok-url>/slack/interactive`, and
+the bot invited to the channel.
 
-- Socket Mode: Off (hides the Request URL field if on)
-- Interactivity: On
-- Request URL: https://<your-ngrok-url>/slack/interactive
-- Invite the bot to your channel: /invite @LeadBot
-
-### 6. Google Apps Script
-
-Open the Sheet then Extensions -> Apps Script.
-Do NOT open script.google.com directly if you have multiple Google accounts.
+**Google Apps Script** — open the Sheet, then `Extensions -> Apps Script`. Do
+not open `script.google.com` directly; with several Google accounts signed in it
+resolves the wrong one and reports the file as missing.
 
 ```javascript
-var WEBHOOK_URL = "https://<your-ngrok-url>/webhook/form";
+var WEBHOOK_URL = "https://<ngrok-url>/webhook/form";
 var SECRET      = "<FORM_WEBHOOK_SECRET from .env>";
-var TAB_NAME    = "BrightPath Lead Database";
+var TAB_NAME    = "Form Responses 1";
 
 function onFormSubmit(e) {
-  var rowNumber;
-  if (e && e.range) {
-    rowNumber = e.range.getRow();
-  } else {
-    rowNumber = SpreadsheetApp.getActiveSpreadsheet()
-                  .getSheetByName(TAB_NAME).getLastRow();
-  }
+  var rowNumber = (e && e.range)
+    ? e.range.getRow()
+    : SpreadsheetApp.getActiveSpreadsheet()
+        .getSheetByName(TAB_NAME).getLastRow();
+
   var response = UrlFetchApp.fetch(WEBHOOK_URL, {
     "method": "post",
     "contentType": "application/json",
-    "payload": JSON.stringify({"secret": SECRET, "row_number": rowNumber}),
+    "payload": JSON.stringify({ "secret": SECRET, "row_number": rowNumber }),
     "muteHttpExceptions": true
   });
+
   Logger.log("row " + rowNumber + " -> HTTP " + response.getResponseCode());
 }
 
 function testWebhook() { onFormSubmit(null); }
 ```
 
-Add trigger: Triggers (clock icon) -> Add Trigger
+Then `Triggers -> Add Trigger`: function `onFormSubmit`, source **From
+spreadsheet**, type **On form submit**. A function named `onFormSubmit` does not
+run by itself — without the trigger, only the 60-second poll will pick the row
+up. The **Deploy** button is never needed; that is for web apps.
 
-```
-Function:      onFormSubmit
-Event source:  From spreadsheet
-Event type:    On form submit
-```
+* * *
 
-A 60-second polling backup runs alongside this. If the trigger fails,
-the backup catches the row within a minute.
+## Environment Variables
 
----
+`.env` holds credentials only. Non-secret settings live in `config.py`.
 
-## Running
-
-Two terminals, both from the project folder:
-
-```bash
-# Terminal 1 - the main system
-venv\Scripts\python.exe main.py
-
-# Terminal 2 - public URL for Slack buttons and form webhook
-ngrok.exe http 8000
-```
-
-Open http://127.0.0.1:8000/health to see what is loaded,
-which leads are waiting for approval, and when the next jobs run.
-
-| Process | Needed for |
+| Variable | Description |
 |---|---|
-| main.py | everything - classification, emails, follow-ups, polling |
-| ngrok | only incoming requests: Slack buttons and form webhook |
+| `GROQ_API_KEY` | Groq console API key, `gsk_...` |
+| `GOOGLE_SHEET_ID` | The id between `/d/` and `/edit` in the sheet URL |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | Path to the key file, not the JSON itself |
+| `GMAIL_ADDRESS` | Sending account |
+| `GMAIL_APP_PASSWORD` | 16-character App Password, not the login password |
+| `SLACK_BOT_TOKEN` | Bot User OAuth Token, `xoxb-...` |
+| `SLACK_CHANNEL_ID` | Target channel, `C...` |
+| `SLACK_SIGNING_SECRET` | Verifies that interactions came from Slack |
+| `HUBSPOT_API_TOKEN` | Private app token, `pat-...` |
+| `FORM_WEBHOOK_SECRET` | Shared word between the Apps Script and the webhook |
 
-Follow-ups do not need ngrok. If the computer was off at the scheduled
-time, the follow-up sends within a minute of the next start. Nothing is
-lost because every pending job is stored in leads.db.
+## Configuration
 
----
+Behaviour lives in `config.py`, one file, no credentials.
 
-## Testing Each File Individually
+| Setting | Default | Effect |
+|---|---|---|
+| `SHEET_TAB_NAME` | `Form Responses 1` | The tab, not the spreadsheet name |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq retires models; swap here |
+| `GROQ_TEMPERATURE` | `0.3` | Lower is steadier |
+| `GROQ_MAX_RETRIES` | `3` | Backoff on free-tier rate limits |
+| `COMPANY_NAME` / `SENDER_NAME` | BrightPath / Peal Hasan | Email signature |
+| `COMPANY_SERVICES` | one line | How the AI describes the business |
+| `BUDGET_THRESHOLD` | `1000` | USD/month; at or above this a lead can be Hot |
+| `FOLLOWUP_DAYS` | `3` | Days to wait |
+| `FOLLOWUP_SKIP_WEEKENDS` | `False` | `True` counts Mon–Fri only |
+| `FOLLOWUP_SEND_HOUR` | `10` | Dhaka time, so nothing arrives at 3 AM |
+| `POLL_SECONDS` | `60` | Backup sheet check; `0` disables it |
+| `TIMEZONE` | `Asia/Dhaka` | Applied to every date calculation |
 
-Every file has a self-test at the bottom:
+Email tone is not code either — `HOT_EMAIL_STYLE`, `WARM_EMAIL_STYLE` and
+`FOLLOWUP_STYLE` in `prompts.py`.
+
+* * *
+
+## Project Structure
+
+```
+lead-generation/
+├── main.py                 app entry point: FastAPI, scheduler, poller. No logic.
+├── webhook.py              three endpoints and the order of operations
+├── classifier.py           LangGraph agent: budget parsing, Groq call, validation
+├── prompts.py              every word sent to the LLM
+├── sheets.py               the only module that touches Google Sheets
+├── email_sender.py         the only module that opens an SMTP connection
+├── slack_handler.py        the only module that calls Slack
+├── hubspot_handler.py      the only module that calls HubSpot
+├── scheduler.py            follow-up timing, restart recovery, 60s poll
+├── database.py             the only module that writes SQL
+├── config.py               the only module that reads .env
+├── requirements.txt        pinned to tested versions
+├── CLAUDE.md               build rules and decision log
+├── .env                    credentials — never committed
+└── service_account.json    Google key — never committed
+```
+
+Boundaries are strict on purpose: one integration per file, plain functions
+rather than classes with hidden state, and no cross-imports except through
+`config`. Swapping HubSpot for another CRM, or Groq for another provider, means
+rewriting one file.
+
+Every module carries a self-test:
 
 ```bash
-venv\Scripts\python.exe config.py          # masked credentials report
-venv\Scripts\python.exe database.py        # insert, read back, clean up
-venv\Scripts\python.exe sheets.py          # column check, read, safe write test
-venv\Scripts\python.exe prompts.py         # prints the finished prompts
-venv\Scripts\python.exe classifier.py      # classifies the newest lead for real
-venv\Scripts\python.exe email_sender.py    # sends two real test emails
-venv\Scripts\python.exe slack_handler.py   # posts a real message with buttons
-venv\Scripts\python.exe hubspot_handler.py # creates a real contact
-venv\Scripts\python.exe scheduler.py       # date maths and restart recovery
-venv\Scripts\python.exe webhook.py         # runs the whole flow on newest row
+venv\Scripts\python.exe config.py           # masked credential report
+venv\Scripts\python.exe database.py         # insert, read back, clean up
+venv\Scripts\python.exe sheets.py           # header check, read, reversible write
+venv\Scripts\python.exe prompts.py          # renders the finished prompts
+venv\Scripts\python.exe classifier.py       # classifies the newest live row
+venv\Scripts\python.exe email_sender.py     # sends two real emails
+venv\Scripts\python.exe slack_handler.py    # posts a real interactive message
+venv\Scripts\python.exe hubspot_handler.py  # creates a real contact
+venv\Scripts\python.exe scheduler.py        # date maths and restart recovery
+venv\Scripts\python.exe webhook.py          # the whole flow, end to end
 ```
 
-sheets.py restores the old value after its write test.
-database.py and scheduler.py delete their test rows.
+`sheets.py` restores the original cell after its write test; `database.py` and
+`scheduler.py` delete their fixtures. The Slack, HubSpot and email tests create
+real objects by design — an integration that has not been observed working has
+not been tested.
 
----
+* * *
 
-## Processing Status Flow
+## Design Notes
 
-Column 15 always holds one of these:
+**LangGraph state must be declared.** `StateGraph(dict)` compiles, runs, and
+raises nothing — but each node's return value *replaces* the state instead of
+merging into it, so data written by node 1 vanishes before node 2 reads it. The
+symptom arrives later and in disguise, as a `KeyError` that reads like a missing
+argument. A single-node smoke test cannot catch it, because there is no second
+node to lose anything.
 
+```python
+# Silently lossy: node 2 sees only what node 1 returned
+builder = StateGraph(dict)
+
+# Correct: each key is its own channel, untouched keys survive
+class LeadState(TypedDict):
+    lead: dict            # the sheet row
+    budget_number: int    # written by read_budget
+    raw_reply: str        # written by ask_llm
+    result: dict          # written by check_result
+
+builder = StateGraph(LeadState)
 ```
-Received -> Classified -> Sheet Updated -> Awaiting Approval
-         -> Email Sent -> Stored in HubSpot -> Follow-up Sent
-```
 
-Rejected ends the flow with no email sent.
-Error means a step failed - Slack will have the details.
+**Arithmetic belongs in Python, not the prompt.** Budget is free text, and the
+Hot/Warm boundary is a numeric comparison. Resolving `"$1,000 - $2,500"` to
+`1000` with a regex and passing the number into the prompt removes an entire
+class of model error. The model still sees the raw string, so it can reason
+about qualifiers like "less than".
 
-A row that already has a status is never processed again.
-This stops both the Apps Script and the backup check from
-emailing the same client twice.
+**Validate on the way out.** `check_result` accepts only `Hot`/`Warm` and three
+qualification values. Unparseable JSON degrades to a Warm lead flagged for
+manual review rather than an exception in a background task. Free-tier rate
+limits are retried with backoff, never surfaced as a 500.
 
----
+**Formatting is not the model's job.** Asking for `\n` in a JSON string works
+until it doesn't — one draft arrived as `...can help. Best regards, Peal Hasan
+BrightPath` on a single line. `tidy_body()` now strips whatever sign-off the
+model produced and rebuilds paragraph breaks and signature deterministically.
 
-## Settings You Can Change
+**Two paths in, one guard.** An Apps Script trigger is instant but fragile: it
+breaks on a changed tunnel URL, a revoked authorisation, or a missing trigger
+registration. A 60-second poll is slow but cannot break. Running both, with a
+status check that skips any row already touched, gives instant response and a
+bounded worst case without risking a duplicate email.
 
-All in config.py. No credentials here - those stay in .env.
+**Persist before you schedule.** The follow-up row is written to SQLite before
+the APScheduler job is created, so a crash between the two leaves a recoverable
+record rather than a silent gap. A fresh connection is opened per call —
+APScheduler runs jobs on another thread and SQLite objects to sharing.
 
-| Setting | Default | What it does |
-|---|---|---|
-| SHEET_TAB_NAME | BrightPath Lead Database | the tab name |
-| GROQ_MODEL | llama-3.3-70b-versatile | change if Groq retires this model |
-| GROQ_TEMPERATURE | 0.3 | lower = more consistent answers |
-| BUDGET_THRESHOLD | 1000 | USD/month - at or above this a lead can be Hot |
-| FOLLOWUP_DAYS | 3 | business days to wait |
-| FOLLOWUP_SKIP_WEEKENDS | True | counts Monday-Friday only |
-| FOLLOWUP_SEND_HOUR | 10 | Dhaka time, nothing lands at 3 AM |
-| POLL_SECONDS | 60 | backup sheet check interval |
+**Credential lessons that cost time.** A Google service-account key grants
+nothing until its `client_email` is added to the sheet's sharing list. Gmail
+prints App Passwords in four space-separated groups, and SMTP auth fails
+unhelpfully unless they are stripped. Slack's `SignatureVerifier` raises on a
+missing timestamp header instead of returning `False`, which turns an unsigned
+probe into a 500 unless it is guarded.
 
-To change email tone edit HOT_EMAIL_STYLE, WARM_EMAIL_STYLE,
-FOLLOWUP_STYLE in prompts.py.
-
-To change classification rules edit CLASSIFICATION_RULES in prompts.py.
-
----
+* * *
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Buttons do nothing | ngrok or server is down, or Slack URL is stale | restart both, re-save URL in Slack app |
-| No Request URL box in Slack | Socket Mode is on | turn Socket Mode off |
-| Form submitted, nothing happens | Apps Script trigger missing | Apps Script -> Triggers -> Add Trigger. Backup catches it within 1 min |
-| Apps Script log says 401 | SECRET and FORM_WEBHOOK_SECRET differ | make them identical |
-| Apps Script opens wrong account | multiple Google accounts signed in | open Sheet first -> Extensions -> Apps Script |
-| exceeds grid limits | sheet has fewer than 15 columns | add the missing columns |
-| Sheet not found | not shared with service account | share as Editor with client_email |
-| HubSpot 403 | missing scope | add all 4 scopes, re-copy the token |
-| Custom fields invisible in HubSpot | not added to sidebar | open contact -> About -> gear icon -> add fields |
-| Ngrok ERR_NGROK_334 | free plan allows one tunnel | stop at dashboard.ngrok.com/agents |
-| Emails land in spam | free @gmail.com sending automated mail | see note below |
-| model_decommissioned | Groq retired the model | update GROQ_MODEL in config.py |
+| Buttons do nothing | Server or tunnel down, stale Slack URL | Restart both, re-save the Request URL |
+| No Request URL field in Slack | Socket Mode enabled | Turn Socket Mode off |
+| Form submitted, nothing happens | Trigger not registered | Add the trigger; the poll still catches it within 60s |
+| Apps Script logs `401` | `SECRET` differs from `FORM_WEBHOOK_SECRET` | Make them identical |
+| Apps Script will not open | Multiple Google accounts, `authuser=2` | Open the Sheet first, then Extensions |
+| `exceeds grid limits` | Sheet narrower than 15 columns | Insert the missing columns |
+| `SpreadsheetNotFound` | Not shared with the service account | Share as Editor with `client_email` |
+| HubSpot `403` | Missing scope | Add all four, commit, re-copy the token |
+| Custom fields not visible | Not on the record sidebar | Contact -> About -> gear -> add them |
+| `ERR_NGROK_334` | Free plan allows one tunnel | Stop the other at `dashboard.ngrok.com/agents` |
+| `model_decommissioned` | Groq retired the model | Update `GROQ_MODEL` |
+| Mail lands in spam | Free `@gmail.com` sending automated outreach | See below |
 
-About email spam: Automated sales email from a free @gmail.com address
-is often filtered. For real clients, send from your own domain with SPF, DKIM,
-and DMARC configured. Only GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env
-need to change - no code changes required.
+Deliverability is not a code problem. Automated outreach from a consumer Gmail
+address will be filtered regardless of message content. Production use means a
+domain you control with SPF, DKIM and DMARC configured — at which point only
+`GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD` change.
 
----
+* * *
 
-## Never Commit These
+## Deployment
 
-.gitignore already covers them:
+Ngrok is a development tool. For a permanent installation, run the app on a
+small VPS or a container host, point the Slack Request URL and the Apps Script
+at its real hostname, and supervise the process. No application code changes —
+only two URLs. Moving off SQLite is only worth it on a host with ephemeral
+storage, and touches `database.py` alone.
 
-```
-.env                   every credential
-service_account.json   the Google key
-leads.db               lead data
-venv/                  the virtual environment
-ngrok.exe              downloaded tool
-```
-
----
-
-## Going to Production
-
-Ngrok is for local testing only. For a permanent setup:
-
-1. Deploy to a server - Railway, Render, or a VPS (Ubuntu 22.04, KVM 1 is enough)
-2. Point the Slack Request URL and Apps Script at the server's real address
-3. Replace SQLite with PostgreSQL so data survives container restarts
-4. Keep the app running with a process manager
-
-Nothing in the code has to change - only the two URLs and the database connection.
-
-The rules this project was built to are in CLAUDE.md.
-Read that before changing anything significant.
-
----
+* * *
 
 ## Author
 
-**Peal Hasan**
-Python / AI / Data Science / Computer Science Instructor - Preply (10 years)
+**Peal Hasan** — Python, AI, Data Science and Computer Science instructor.
 
-Built as a hands-on exploration of LangGraph agent design, third-party API
-integration, and real automation workflows - the kind of things that only
-become clear when you move from teaching the theory to running the system.
-#   l e a d - g e n e r a t i o n  
- 
+Built to close the gap between teaching integration patterns and operating them:
+the service-account sharing model, Slack's authorship rules, silent state loss in
+a graph runtime, and what a scheduler owes you after a restart.
+
+## License
+
+MIT

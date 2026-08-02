@@ -1,0 +1,43 @@
+# ==========================================================
+# AI Lead Qualification System - Dependencies
+# Install with:  pip install -r requirements.txt
+#
+# Versions are pinned (==) to the exact versions that were
+# tested and confirmed working on Python 3.13.9 / Windows.
+# ==========================================================
+
+# ---------- Web / API layer ----------
+fastapi==0.141.1             # webhook receiver + API layer
+uvicorn[standard]==0.52.1    # ASGI server that runs the FastAPI app
+python-multipart==0.0.32     # Slack sends button clicks as form-encoded data
+
+# ---------- Config ----------
+python-dotenv==1.2.2         # loads the .env file into environment variables
+
+# ---------- AI (LLM + agent workflow) ----------
+langchain==1.3.14            # LangChain framework (v1 API)
+langchain-groq==1.1.3        # Groq LLM connector (model: llama3-70b-8192)
+langgraph==1.2.10            # graph-based agent workflow for classification
+
+# ---------- Google Sheets ----------
+gspread==6.2.1               # simple wrapper around the Google Sheets API
+google-auth==2.56.2          # Service Account authentication
+
+# ---------- Slack ----------
+slack_sdk==3.43.0            # send messages + verify Slack request signature
+
+# ---------- HubSpot ----------
+requests==2.34.2             # plain HTTP calls to the HubSpot REST API
+
+# ---------- Scheduler ----------
+APScheduler==3.11.3          # schedules the follow-up email
+pytz==2026.3.post1           # Asia/Dhaka (UTC+6) timezone support
+
+# ==========================================================
+# Already part of the Python standard library - NOT installed:
+#   sqlite3    -> database.py       (pending approvals + follow-ups)
+#   smtplib    -> email_sender.py   (Gmail SMTP)
+#   email      -> email_sender.py   (building the email message)
+#   datetime   -> scheduler.py      (business-day calculation)
+#   json / os  -> used across files
+# ==========================================================

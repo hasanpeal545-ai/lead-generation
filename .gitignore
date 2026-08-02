@@ -1,0 +1,16 @@
+# Credentials - NEVER commit these
+.env
+service_account.json
+
+# Virtual environment
+venv/
+
+# Local database
+leads.db
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local testing tool
+ngrok.exe
