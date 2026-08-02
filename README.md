@@ -14,6 +14,11 @@ Built as a study in wiring real third-party services together — the failure
 modes that only show up once Google, Slack, Groq and HubSpot are all in the same
 request path.
 
+![The approval step in Slack](docs/slack-approval.png)
+
+*The only manual step: lead summary, the AI-drafted reply, and three buttons.
+Edit opens a modal, because Slack does not let a user edit a bot's message.*
+
 * * *
 
 ## Architecture
@@ -285,6 +290,7 @@ lead-generation/
 ├── config.py               the only module that reads .env
 ├── requirements.txt        pinned to tested versions
 ├── CLAUDE.md               build rules and decision log
+├── docs/                   screenshots used by this README
 ├── .env                    credentials — never committed
 └── service_account.json    Google key — never committed
 ```
